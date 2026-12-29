@@ -22,6 +22,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import sys
 import time
@@ -273,6 +274,7 @@ class TrainConfig:
     resume_from: Path | None = None
     hf_repo_id: str | None = None
     hf_path_prefix: str = "adapters/gtavc_run1"
+    hub_base_model: str = "LumineResearch/Lumine2"
     seed: int = 42
 
 
@@ -377,6 +379,63 @@ def format_model_overview(
         "[train_lora] ======================",
     ])
     return "\n".join(lines)
+
+
+def _is_local_model_ref(ref: str, model_path: str) -> bool:
+    val = str(ref or "").strip()
+    if not val:
+        return True
+    if val.startswith(("/", "./", "../", "~")) or "\\" in val or ":" in val:
+        return True
+    if val == model_path and (
+        model_path.startswith(("/", "./", "../", "~"))
+        or "\\" in model_path
+        or ":" in model_path
+        or Path(model_path).exists()
+    ):
+        return True
+    return False
+
+
+def sanitize_adapter_metadata_for_hub(
+    output_dir: Path,
+    model_path: str,
+    hub_base_model: str = "LumineResearch/Lumine2",
+) -> None:
+    """Replace local filesystem base_model paths in PEFT adapter metadata with a valid Hub repo ID."""
+    canonical = (hub_base_model or "").strip()
+    if not canonical:
+        return
+
+    cfg_path = Path(output_dir) / "adapter_config.json"
+    if cfg_path.is_file():
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        base_val = data.get("base_model_name_or_path")
+        if base_val is None or _is_local_model_ref(str(base_val), model_path):
+            data["base_model_name_or_path"] = canonical
+            cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    readme_path = Path(output_dir) / "README.md"
+    if readme_path.is_file():
+        text = readme_path.read_text(encoding="utf-8")
+        new_text = text
+
+        def _replace_yaml_base(match: re.Match[str]) -> str:
+            prefix, raw_val = match.group(1), match.group(2).strip()
+            unquoted = raw_val.strip("'\"")
+            if _is_local_model_ref(unquoted, model_path):
+                return f"{prefix}{canonical}"
+            return match.group(0)
+
+        new_text = re.sub(
+            r"(?m)^(base_model:\s*)(.+?)\s*$",
+            _replace_yaml_base,
+            new_text,
+        )
+        if model_path and _is_local_model_ref(model_path, model_path):
+            new_text = new_text.replace(model_path, canonical)
+        if new_text != text:
+            readme_path.write_text(new_text, encoding="utf-8")
 
 
 def run_training(cfg: TrainConfig) -> dict:
@@ -574,6 +633,7 @@ def run_training(cfg: TrainConfig) -> dict:
     def _save_snapshot(status: str, stages_data: list[dict], state_dict: dict | None = None) -> dict:
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(cfg.output_dir))
+        sanitize_adapter_metadata_for_hub(cfg.output_dir, cfg.model_path, cfg.hub_base_model)
         summary_obj = {
             "status": status,
             "base_model": cfg.model_path,
@@ -609,6 +669,7 @@ def run_training(cfg: TrainConfig) -> dict:
                     path_in_repo=cfg.hf_path_prefix,
                     repo_id=cfg.hf_repo_id,
                     repo_type="model",
+                    ignore_patterns=["README.md", "README.md.*"],
                     commit_message=f"gtavc lora {status}",
                 )
                 print(f"[train_lora] Synced -> hf://{cfg.hf_repo_id}/{cfg.hf_path_prefix} ({status})", flush=True)
@@ -831,6 +892,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume-from", default=None, help="Optional PEFT adapter dir to resume from")
     parser.add_argument("--hf-repo-id", default=None, help="Optional private HF repo to mirror checkpoints")
     parser.add_argument("--hf-path-prefix", default="adapters/gtavc_run1")
+    parser.add_argument("--hub-base-model", default="LumineResearch/Lumine2", help="Canonical Hugging Face model ID recorded in adapter metadata/card")
     parser.add_argument("--include-vision-merger", action="store_true")
     parser.add_argument("--no-linear-attn", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -858,6 +920,7 @@ def main(argv: list[str] | None = None) -> int:
         resume_from=Path(args.resume_from) if args.resume_from else None,
         hf_repo_id=args.hf_repo_id,
         hf_path_prefix=args.hf_path_prefix,
+        hub_base_model=args.hub_base_model,
         include_linear_attn=not args.no_linear_attn,
         include_vision_merger=args.include_vision_merger,
         seed=args.seed,
