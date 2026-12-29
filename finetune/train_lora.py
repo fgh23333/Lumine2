@@ -305,7 +305,7 @@ def run_training(cfg: TrainConfig) -> dict:
     quant = cfg.quantization.lower()
     if quant == "auto":
         quant = "4bit" if vram_gb < 36.0 else "bf16"
-    print(f"[train_lora] GPU={torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB) quantization={quant}")
+    print(f"[train_lora] GPU={torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB) quantization={quant}", flush=True)
 
     processor = AutoProcessor.from_pretrained(cfg.model_path, trust_remote_code=True)
     tokenizer = processor.tokenizer
@@ -348,13 +348,13 @@ def run_training(cfg: TrainConfig) -> dict:
     )
     if not target_modules:
         raise RuntimeError("No matching LoRA target modules discovered in loaded model")
-    print(f"[train_lora] Discovered {len(target_modules)} LoRA target linear modules")
+    print(f"[train_lora] Discovered {len(target_modules)} LoRA target linear modules", flush=True)
 
     resumed = False
     resume_state: dict = {}
     stage_summaries: list[dict] = []
     if cfg.resume_from is not None and (cfg.resume_from / "adapter_config.json").is_file():
-        print(f"[train_lora] Resuming LoRA weights from {cfg.resume_from}")
+        print(f"[train_lora] Resuming LoRA weights from {cfg.resume_from}", flush=True)
         model = PeftModel.from_pretrained(model, str(cfg.resume_from), is_trainable=True)
         resumed = True
         state_path = cfg.resume_from / "train_state.json"
@@ -429,9 +429,9 @@ def run_training(cfg: TrainConfig) -> dict:
                 lr=cfg.learning_rate,
                 weight_decay=cfg.weight_decay,
             )
-            print("[train_lora] Using PagedAdamW8bit optimizer")
+            print("[train_lora] Using PagedAdamW8bit optimizer", flush=True)
         except Exception as exc:
-            print(f"[train_lora] PagedAdamW8bit unavailable ({exc}); falling back to AdamW")
+            print(f"[train_lora] PagedAdamW8bit unavailable ({exc}); falling back to AdamW", flush=True)
     if optimizer is None:
         optimizer = torch.optim.AdamW(
             trainable_params,
@@ -586,6 +586,13 @@ def run_training(cfg: TrainConfig) -> dict:
             raw_loss = float(raw_loss_t.detach().item())
             losses.append(raw_loss)
             micro_idx += 1
+            if len(losses) == 1:
+                print(
+                    f"  [{stage_name}] first micro-step backward OK "
+                    f"(loss={raw_loss:.4f}, elapsed={time.monotonic() - t_stage_start:.1f}s, "
+                    f"VRAM={torch.cuda.memory_allocated() / 1e9:.2f}GB)",
+                    flush=True,
+                )
 
             if micro_idx % cfg.grad_accum_steps == 0 or micro_idx == total_planned_micro:
                 torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
@@ -595,18 +602,18 @@ def run_training(cfg: TrainConfig) -> dict:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 opt_step += 1
-                if opt_step == 1 or opt_step % 2 == 0 or opt_step == total_opt_steps:
-                    elapsed = time.monotonic() - t_stage_start
-                    done_steps_now = max(1, len(losses) // max(1, cfg.grad_accum_steps))
-                    sec_per_step = elapsed / done_steps_now
-                    recent_avg = sum(losses[-cfg.grad_accum_steps :]) / min(len(losses), cfg.grad_accum_steps)
-                    vram_used = torch.cuda.memory_allocated() / 1e9
-                    print(
-                        f"  [{stage_name}] step {opt_step}/{total_opt_steps} "
-                        f"loss={recent_avg:.4f} lr={lr_now:.2e} "
-                        f"elapsed={elapsed:.0f}s ({sec_per_step:.1f}s/step) VRAM={vram_used:.2f}GB",
-                        flush=True,
-                    )
+                elapsed = time.monotonic() - t_stage_start
+                done_steps_now = max(1, len(losses) // max(1, cfg.grad_accum_steps))
+                sec_per_step = elapsed / done_steps_now
+                eta_min = sec_per_step * max(0, total_opt_steps - opt_step) / 60.0
+                recent_avg = sum(losses[-cfg.grad_accum_steps :]) / min(len(losses), cfg.grad_accum_steps)
+                vram_used = torch.cuda.memory_allocated() / 1e9
+                print(
+                    f"  [{stage_name}] step {opt_step}/{total_opt_steps} "
+                    f"loss={recent_avg:.4f} lr={lr_now:.2e} "
+                    f"elapsed={elapsed:.0f}s ({sec_per_step:.1f}s/step, eta={eta_min:.1f}m) VRAM={vram_used:.2f}GB",
+                    flush=True,
+                )
                 if cfg.save_every_steps > 0 and opt_step % cfg.save_every_steps == 0 and opt_step < total_opt_steps:
                     partial_summary = [*stage_summaries, {
                         "stage": stage_name,
