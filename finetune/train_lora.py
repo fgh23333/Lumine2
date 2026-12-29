@@ -15,6 +15,7 @@ Key alignment rules verified against ``server/sash/server.py`` and ``server/sash
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 import json
 import math
@@ -288,6 +289,96 @@ def _extract_ordered_image_refs(messages: list[dict]) -> list[str]:
     return refs
 
 
+def format_model_overview(
+    *,
+    model_config,
+    quant: str,
+    target_modules: list[str],
+    cfg: TrainConfig,
+    gpu_name: str,
+    vram_alloc_gb: float,
+    vram_reserved_gb: float,
+    vram_total_gb: float,
+    trainable_params_count: int,
+    all_params_count: int,
+    resumed: bool,
+) -> str:
+    """Build a concise, config-layout-safe summary block for training startup logs."""
+    archs = getattr(model_config, "architectures", None) or []
+    arch_str = ", ".join(str(a) for a in archs) if archs else type(model_config).__name__
+    model_type = getattr(model_config, "model_type", None)
+    if model_type:
+        arch_str = f"{arch_str} (model_type={model_type})"
+
+    text_cfg = getattr(model_config, "text_config", model_config)
+    text_parts = []
+    for label, attr in (
+        ("layers", "num_hidden_layers"),
+        ("hidden_size", "hidden_size"),
+        ("vocab_size", "vocab_size"),
+        ("max_pos", "max_position_embeddings"),
+    ):
+        val = getattr(text_cfg, attr, None)
+        if val is not None:
+            text_parts.append(f"{label}={val}")
+
+    vis_cfg = getattr(model_config, "vision_config", None)
+    vis_parts = []
+    if vis_cfg is not None:
+        depth = getattr(vis_cfg, "depth", None)
+        if depth is None:
+            depth = getattr(vis_cfg, "num_hidden_layers", None)
+        if depth is not None:
+            vis_parts.append(f"depth={depth}")
+        vis_hidden = getattr(vis_cfg, "hidden_size", None)
+        if vis_hidden is not None:
+            vis_parts.append(f"hidden_size={vis_hidden}")
+
+    pct = 100.0 * trainable_params_count / max(1, all_params_count)
+    param_line = (
+        f"trainable={trainable_params_count:,} ({trainable_params_count / 1e6:.2f}M) / "
+        f"total={all_params_count:,} ({pct:.2f}%)"
+    )
+    if quant == "4bit":
+        param_line += " [base 4-bit weights packed]"
+
+    leaf_counts = Counter(name.rsplit(".", 1)[-1] for name in target_modules)
+    breakdown = ", ".join(f"{k}={v}" for k, v in sorted(leaf_counts.items())) or "none"
+    hf_dest = f"hf://{cfg.hf_repo_id}/{cfg.hf_path_prefix}" if cfg.hf_repo_id else "disabled"
+
+    lines = [
+        "[train_lora] === Model Overview ===",
+        f"  Architecture         : {arch_str}",
+    ]
+    if text_parts:
+        lines.append(f"  Text trunk           : {', '.join(text_parts)}")
+    if vis_parts:
+        lines.append(f"  Vision encoder       : {', '.join(vis_parts)}")
+    lines.extend([
+        f"  Parameters           : {param_line}",
+        (
+            f"  LoRA config          : r={cfg.lora_r}, alpha={cfg.lora_alpha}, dropout={cfg.lora_dropout}, "
+            f"linear_attn={cfg.include_linear_attn}, vision_merger={cfg.include_vision_merger}, "
+            f"targets={len(target_modules)}"
+        ),
+        f"  LoRA target breakdown: {breakdown}",
+        "  Frozen/excluded      : mtp.*=excluded, embed_tokens/lm_head=excluded",
+        (
+            f"  Training & sync      : stage={cfg.stage}, quant={quant}, epochs={cfg.epochs}, "
+            f"reasoning_epochs={cfg.reasoning_epochs}, grad_accum={cfg.grad_accum_steps}, "
+            f"max_frames={cfg.max_frames_per_window}, lr={cfg.learning_rate:.1e}, "
+            f"save_every={cfg.save_every_steps}, resumed={resumed}"
+        ),
+        f"  Checkpoints          : local={cfg.output_dir}, drive={cfg.save_copy_dir or 'disabled'}, hf={hf_dest}",
+        (
+            f"  GPU / VRAM (post-load): {gpu_name} | allocated={vram_alloc_gb:.2f}GB, "
+            f"reserved={vram_reserved_gb:.2f}GB / total={vram_total_gb:.1f}GB"
+        ),
+        "[train_lora] ======================",
+    ])
+    return "\n".join(lines)
+
+
 def run_training(cfg: TrainConfig) -> dict:
     """Execute LoRA/QLoRA fine-tuning and save PEFT adapter + summary metrics."""
     import torch
@@ -327,7 +418,17 @@ def run_training(cfg: TrainConfig) -> dict:
             bnb_4bit_compute_dtype=torch.bfloat16,
         )
 
+    if not sys.stderr.isatty():
+        try:
+            from transformers.utils import logging as hf_logging
+
+            hf_logging.disable_progress_bar()
+        except Exception:
+            pass
+    t_load = time.monotonic()
+    print(f"[train_lora] Loading base model from {cfg.model_path} (quantization={quant}) ...", flush=True)
     model = AutoModelForImageTextToText.from_pretrained(cfg.model_path, **load_kwargs)
+    print(f"[train_lora] Base model loaded in {time.monotonic() - t_load:.1f}s", flush=True)
     for p in model.parameters():
         p.requires_grad_(False)
     if quant == "4bit":
@@ -378,6 +479,28 @@ def run_training(cfg: TrainConfig) -> dict:
         )
         model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
+    sys.stdout.flush()
+    if hasattr(model, "get_nb_trainable_parameters"):
+        trainable_cnt, total_cnt = model.get_nb_trainable_parameters()
+    else:
+        trainable_cnt = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total_cnt = sum(p.numel() for p in model.parameters())
+    print(
+        format_model_overview(
+            model_config=model.config,
+            quant=quant,
+            target_modules=target_modules,
+            cfg=cfg,
+            gpu_name=torch.cuda.get_device_name(0),
+            vram_alloc_gb=torch.cuda.memory_allocated() / 1e9,
+            vram_reserved_gb=torch.cuda.memory_reserved() / 1e9,
+            vram_total_gb=vram_gb,
+            trainable_params_count=int(trainable_cnt),
+            all_params_count=int(total_cnt),
+            resumed=resumed,
+        ),
+        flush=True,
+    )
 
     def _collate_record(rec: dict) -> dict[str, torch.Tensor]:
         messages = rec["messages"]
